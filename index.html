@@ -248,7 +248,12 @@
     .good { color: var(--good); }
     .warn { color: var(--warn); }
     .bad { color: var(--bad); }
+    #tableWrap {
+      max-width: 100%;
+      overflow-x: auto;
+    }
     table {
+      min-width: 38rem;
       width: 100%;
       border-collapse: collapse;
       margin-top: 10px;
@@ -324,7 +329,6 @@
           </select>
         </div>
         <p id="modeFormula" class="formula" style="display:none;"></p>
-        <!-- Precursor m/z (isolation centre) placed first in inputs pane -->
 
         <div class="row">
           <label for="precursorMz">Precursor m/z (isolation centre)</label>
@@ -389,13 +393,6 @@
           <button class="primary" onclick="loadExample()">Load example</button>
         </div>
 
-<!--        <h3 style="margin-top:18px;">Method</h3>
-        <div class="formula">Overlap condition for a fixed precursor m/z window: r₁ / z₁ = r₂ / z₂</div>
-        <p class="small">
-          For a pair of charge states z₁ and z₂, the first exact overlap occurs at reductions
-          r₁ = z₁ / gcd(z₁,z₂) and r₂ = z₂ / gcd(z₁,z₂). The window-wide safe limit is the smallest
-          pair threshold minus 1.
-        </p>-->
       </div>
 
       <!-- Removed the separate summary pane to avoid confusion.  A hidden summary element remains for error reporting -->
@@ -442,8 +439,8 @@
 
     <div class="card" style="margin-top:20px;">
       <h2>Charge pair thresholds</h2>
-      <p class="small">The earliest exact overlap is controlled by the smallest threshold in this table.</p>
-      <div id="tableWrap"></div>
+      <p class="small">The smallest numeric threshold gives the first exact overlap. Coprime pairs have no exact overlap between charged products.</p>
+      <div id="tableWrap" role="region" aria-label="Charge pair thresholds" tabindex="0"></div>
       <!-- Moved the pair table export button here from the inputs pane -->
       <div class="btns" style="margin-top:8px;">
         <button class="primary" onclick="downloadCsv()">Export pair table (CSV)</button>
@@ -452,7 +449,7 @@
 
     <footer class="site-footer">
       <div>
-        <strong>Novalap</strong>
+        <strong>Novalap v1.0.0-beta.1</strong>
         <p>Predict overlap-free charge reduced product ions for SPS MS<sup>3</sup> targets.</p>
       </div>
       <div>
@@ -567,13 +564,15 @@
             const z1 = charges[i];
             const z2 = charges[j];
             const d = gcd(z1, z2);
-            const r1 = z1 / d;
-            const r2 = z2 / d;
-            const threshold = Math.max(r1, r2);
-            const safePair = threshold - 1;
-            const withinReport = threshold <= maxReductions ? 'Yes' : 'No';
-            const row = { z1, z2, gcd: d, r1, r2, threshold, safePair, withinReport };
+            // Equal reduction fractions require r₁/z₁ = r₂/z₂. For gcd 1,
+            // the first positive solution neutralises both ions.
+            const r1 = d > 1 ? z1 / d : null;
+            const r2 = d > 1 ? z2 / d : null;
+            const threshold = d > 1 ? Math.max(r1, r2) : null;
+            const safePair = threshold === null ? Math.max(z1, z2) - 1 : threshold - 1;
+            const row = { z1, z2, gcd: d, r1, r2, threshold, safePair };
             rows.push(row);
+            if (threshold === null) continue;
             if (threshold < earliestThreshold) {
               earliestThreshold = threshold;
               earliestPairs = [row];
@@ -583,31 +582,23 @@
           }
         }
 
-        rows.sort((a, b) => a.threshold - b.threshold || a.z1 - b.z1 || a.z2 - b.z2);
+        rows.sort((a, b) => (a.threshold ?? Infinity) - (b.threshold ?? Infinity) || a.z1 - b.z1 || a.z2 - b.z2);
         lastRows = rows;
 
-        const safeWindow = earliestThreshold - 1;
-        const overlapExistsWithinReport = rows.some(r => r.threshold <= maxReductions);
-
-        // Compute individual safe limits for each charge state.  For a given z, the safe limit is
-        // the smallest safePair among all pairs involving z.  If there is only one charge
-        // (should not happen due to validation), the limit is zero by default.
-        chargeSafeLimits = {};
-        charges.forEach(z => {
-          let minSafe = Infinity;
-          charges.forEach(other => {
-            if (other === z) return;
-            const d = gcd(z, other);
-            const threshold = Math.max(z / d, other / d);
-            const safePair = threshold - 1;
-            if (safePair < minSafe) minSafe = safePair;
-          });
-          // If no pairs are found (edge case), set limit to 0
-          chargeSafeLimits[z] = isFinite(minSafe) ? minSafe : 0;
-        });
+        // Each charge can lose at most z - 1 charges. Coprime pairs impose no further limit.
+        chargeSafeLimits = Object.fromEntries(charges.map(z => [z, z - 1]));
+        for (const { z1, z2, threshold, safePair } of rows) {
+          if (threshold === null) continue;
+          chargeSafeLimits[z1] = Math.min(chargeSafeLimits[z1], safePair);
+          chargeSafeLimits[z2] = Math.min(chargeSafeLimits[z2], safePair);
+        }
+        const safeWindow = earliestPairs.length ? earliestThreshold - 1 : charges[charges.length - 1] - 1;
+        const overlapExistsWithinReport = earliestThreshold <= maxReductions;
 
         const summary = document.getElementById('summary');
-        summary.innerHTML = `
+        summary.innerHTML = !earliestPairs.length
+          ? `No exact overlap between charged products for charges ${charges.join(', ')}.`
+          : `
           <div class="pill">Charges: <span class="mono">${charges.join(', ')}</span></div>
           <div class="pill">Earliest overlap threshold: <b>${earliestThreshold}</b> reductions</div>
           <div class="pill">Guaranteed safe limit: <b class="good">${safeWindow}</b> reductions</div>
@@ -649,9 +640,7 @@
           mwSelect.value = 'all';
           currentSafeLimit = safeWindow;
           currentPrecursorMz = precursorMzInput;
-          // Reset the safe limit text when recalculating
-          const safeInfoEl = document.getElementById('mwSafeInfo');
-          if (safeInfoEl) safeInfoEl.textContent = '';
+          updateMwDetails();
           // Show or hide the export pane based on whether there are charge states
           exportPane.style.display = (mwSelect.options.length > 1) ? '' : 'none';
         })();
@@ -729,7 +718,7 @@
       const contributions = [];
       let maxPredMz = 0;
 
-      // For each charge state, compute its own neutral mass and generate all possible charge-reduced products
+      // Generate charged products up to the requested reduction count.
       charges.forEach(z => {
         // Skip r = 0 to avoid unreacted precursor peaks at the isolation centre
         for (let r = 1; r <= maxReductions; r++) {
@@ -760,11 +749,10 @@
         }
       });
 
-      // define axis bounds: 10% below precursor m/z (for clarity) and extend to include the maximum predicted m/z or at least m/z 16,000
+      // Start at 90% of precursor m/z (minimum 50) and extend 10 beyond the last peak or to 8000.
       const lowMz = Math.max(50, precursorMz * 0.9);
       const highMz = Math.max(maxPredMz + 10, 8000);
-      // Increase the number of sampling points for a smoother Gaussian shape
-      // Increase sampling points further for smoother peak shapes.  8000 points across the axis provides ~2 m/z spacing
+      // Uniformly sample the full range at 16,000 points.
       const points = 16000;
       const step = (highMz - lowMz) / (points - 1);
       const xs = new Array(points);
@@ -799,19 +787,14 @@
             const ci = contributions[i];
             const cj = contributions[j];
             const diff = Math.abs(ci.mz - cj.mz);
-            // MS2 overlap: peaks overlap if difference is less than half the sum of their FWHMs
+            // MS2 overlap: peaks overlap if difference is at most half the sum of their FWHMs
             const halfSum = (ci.fwhm + cj.fwhm) / 2;
             if (diff <= halfSum) {
               ms2Flags[i] = true;
               ms2Flags[j] = true;
             }
-            // MS³ overlap: peaks within the specified MS³ isolation width.  These widths are
-            // provided as full widths, so two peaks overlap if their m/z separation is
-            // less than or equal to the full width.  For example, with a 10 m/z window
-            // centred at 2900 m/z (spanning 2895–2905), any peak within ±10 m/z of that
-            // centre (e.g. 2903 m/z) falls within the window and is considered an MS³
-            // overlap.  We therefore compare the apex-to-apex distance directly against
-            // the full width.
+            // Two equal-width MS³ windows intersect or touch when their centres
+            // are separated by at most one full window width.
             if (diff <= ms3Width) {
               ms3Flags[i] = true;
               ms3Flags[j] = true;
@@ -835,9 +818,8 @@
         }
       }
 
-      // Prepare marker arrays for apex labelling.  Each distinct peak (group of charge-reduced products at the same m/z)
-      // is represented by a single marker.  We colour markers red when multiple (z,r) combinations map to the same m/z,
-      // otherwise green.  The hover text lists each precursor→product charge mapping that contributes to the peak.
+      // Prepare one marker per distinct m/z group.
+      // drawSpectrum assigns marker colours using the overlap flags and selected charge.
       const markerX = [];
       const markerY = [];
       const markerText = [];
@@ -1047,10 +1029,10 @@
                 <td>${chargeLabel(r.z1)}</td>
                 <td>${chargeLabel(r.z2)}</td>
                 <td>${r.gcd}</td>
-                <td class="mono">r₁=${r.r1}, r₂=${r.r2}</td>
-                <td><b>${r.threshold}</b></td>
+                <td class="mono">${r.threshold === null ? 'No overlap' : `r₁=${r.r1}, r₂=${r.r2}`}</td>
+                <td><b>${r.threshold ?? '—'}</b></td>
                 <td>${r.safePair}</td>
-                <td class="${r.threshold <= maxReductions ? 'warn' : 'good'}">${r.threshold <= maxReductions ? 'Yes' : 'No'}</td>
+                <td class="${r.threshold !== null && r.threshold <= maxReductions ? 'warn' : 'good'}">${r.threshold !== null && r.threshold <= maxReductions ? 'Yes' : 'No'}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -1061,9 +1043,7 @@
 
     function loadExample() {
       document.getElementById('reductionMode').value = 'ptcr';
-      reductionModeChanged(); 
-	  document.getElementById('number').value = '2910';
-      modeChanged();
+      document.getElementById('precursorMz').value = '2910';
       document.getElementById('mode').value = 'range';
       modeChanged();
       document.getElementById('avgCharge').value = '10';
@@ -1246,13 +1226,12 @@
           if (isoOn && g.ms3) {
             ms3Set.add(key);
           }
-          // Collect any exact or MS2 overlaps (exclude precursor) for all modes
+          // Collect exact overlaps only, excluding the precursor
           if (!g.isPrecursor && g.overlap) {
             overlapSet.add(key);
           }
         });
       }
-      // Compute the neutral mass for this charge state
       const reductionMode = getReductionMode();
       let exportedCount = 0;
       let listHtml = '';
@@ -1272,16 +1251,14 @@
           exportedCount++;
         }
       }
-      // After listing all safe reductions, append the first overlapping charge-reduced product for this molecular weight.
-      // The first overlap occurs at one reduction beyond the safe limit.
+      // Show the next charged product in red to mark the cutoff for this charge.
       const firstR = safe + 1;
       const firstQ = z - firstR;
       if (firstQ >= 1) {
         const firstMz = productMz(currentPrecursorMz, z, firstR, reductionMode);
         const firstMzStr4 = firstMz.toFixed(4);
         const firstMapping = transitionLabel(z, firstQ, reductionMode);
-        // Only append if this first overlap m/z is above the precursor and not already listed
-        const firstKey = firstMz.toFixed(6);
+        // Append only positive m/z values absent from the displayed list.
         if (firstMz > 0 && !listHtml.includes(firstMzStr4)) {
           listHtml += `<li><span class="bad">${firstMzStr4} (${firstMapping})</span></li>`;
         }
